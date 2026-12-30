@@ -80,6 +80,8 @@ static lv_obj_t *bootStatus;
 enum Page
 {
   PAGE_HOME,
+  PAGE_BOARD,
+  PAGE_MUSIC,
 #if CALENDAR_ENABLED
   PAGE_CALENDAR,
 #endif
@@ -318,8 +320,8 @@ struct WxLook
 
 static WxLook weatherLook(int code, bool day)
 {
-  if (code == 0) return {day ? ICON_SUN : ICON_MOON, day ? COL_SUN : COL_MOON, "Clear"};
-  if (code <= 2) return {day ? ICON_CLOUD_SUN : ICON_CLOUD_MOON, day ? COL_SUN : COL_MOON, "Partly cloudy"};
+  if (code == 0) return {day ? ICON_SUN : ICON_MOON, day ? (uint32_t)COL_SUN : (uint32_t)COL_MOON, "Clear"};
+  if (code <= 2) return {day ? ICON_CLOUD_SUN : ICON_CLOUD_MOON, day ? (uint32_t)COL_SUN : (uint32_t)COL_MOON, "Partly cloudy"};
   if (code == 3) return {ICON_CLOUD, COL_CLOUD, "Overcast"};
   if (code == 45 || code == 48) return {ICON_FOG, COL_FOG, "Fog"};
   if (code >= 51 && code <= 57) return {ICON_CLOUD_RAIN, COL_RAIN, "Drizzle"};
@@ -1686,6 +1688,364 @@ static void updateSensors()
   }
 }
 
+// ---- aice home: the family board and the music player ----
+
+static AiceBoard *aice; // in PSRAM
+static uint32_t seenBoard = UINT32_MAX;
+
+struct BoardRow
+{
+  lv_obj_t *card, *text, *sub;
+};
+enum BoardList
+{
+  LIST_TODO,
+  LIST_SHOP,
+  LIST_UP,
+};
+static lv_obj_t *boardList, *boardNote, *boardLights, *capTodo, *capShop, *capUp;
+static BoardRow todoRow[AICE_MAX_ITEMS], shopRow[AICE_MAX_ITEMS], upRow[AICE_MAX_UPCOMING];
+static lv_obj_t *musicCard, *musicTitle, *musicArtist, *musicState, *musicButtons, *musicPlayIcon, *musicNote;
+
+// The button on a row: tick a chore off, take an item off the list, or
+// cancel a timer. The row goes at once; the next board read confirms it.
+static void boardRowPressed(lv_event_t *e)
+{
+  int code = (int)(intptr_t)lv_event_get_user_data(e);
+  int list = code >> 8, i = code & 0xFF;
+  if (list == LIST_TODO && i < aice->choreCount)
+  {
+    netAiceTicketDone(aice->chores[i].id);
+    lv_obj_add_flag(todoRow[i].card, LV_OBJ_FLAG_HIDDEN);
+  }
+  else if (list == LIST_SHOP && i < aice->shopCount)
+  {
+    netAiceTicketDone(aice->shopping[i].id);
+    lv_obj_add_flag(shopRow[i].card, LV_OBJ_FLAG_HIDDEN);
+  }
+  else if (list == LIST_UP && i < aice->upCount)
+  {
+    netAiceCancel(aice->upcoming[i].id);
+    lv_obj_add_flag(upRow[i].card, LV_OBJ_FLAG_HIDDEN);
+  }
+}
+
+static void lightsOnPressed(lv_event_t *) { netAiceLights(true); }
+static void lightsOffPressed(lv_event_t *) { netAiceLights(false); }
+
+static BoardRow makeBoardRow(lv_obj_t *parent, int list, int index)
+{
+  BoardRow r;
+  r.card = makeCard(parent, 0, 0, 448, 60);
+  lv_obj_set_style_pad_ver(r.card, 7, 0);
+  lv_obj_add_flag(r.card, LV_OBJ_FLAG_HIDDEN);
+  bool timed = list == LIST_UP;
+  r.text = makeLabel(r.card, &font_text_18, COL_TEXT, "");
+  oneLine(r.text, timed ? 200 : 356);
+  lv_obj_align(r.text, LV_ALIGN_LEFT_MID, 0, 0);
+  r.sub = makeLabel(r.card, &font_text_16, COL_ACCENT, "");
+  oneLine(r.sub, 150);
+  lv_obj_set_style_text_align(r.sub, LV_TEXT_ALIGN_RIGHT, 0);
+  lv_obj_align(r.sub, LV_ALIGN_LEFT_MID, 206, 0);
+  if (!timed)
+    lv_obj_add_flag(r.sub, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_t *btn = makeButton(r.card, timed ? LV_SYMBOL_CLOSE : LV_SYMBOL_OK, 52, 44, nullptr);
+  lv_obj_align(btn, LV_ALIGN_RIGHT_MID, 4, 0);
+  lv_obj_add_event_cb(btn, boardRowPressed, LV_EVENT_CLICKED, (void *)(intptr_t)((list << 8) | index));
+  return r;
+}
+
+static void buildBoard(lv_obj_t *t)
+{
+  lv_obj_t *title = makeLabel(t, &lv_font_montserrat_32, COL_TEXT, "Board");
+  lv_obj_set_pos(title, 22, 18);
+
+  boardLights = lv_obj_create(t);
+  lv_obj_remove_style_all(boardLights);
+  lv_obj_set_pos(boardLights, 236, 14);
+  lv_obj_set_size(boardLights, 228, 44);
+  lv_obj_clear_flag(boardLights, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *lightsLabel = makeLabel(boardLights, &font_text_16, COL_MUTED, "Lights");
+  lv_obj_align(lightsLabel, LV_ALIGN_LEFT_MID, 0, 0);
+  lv_obj_t *on = makeButton(boardLights, "On", 76, 44, lightsOnPressed);
+  lv_obj_align(on, LV_ALIGN_RIGHT_MID, -84, 0);
+  lv_obj_t *off = makeButton(boardLights, "Off", 76, 44, lightsOffPressed);
+  lv_obj_align(off, LV_ALIGN_RIGHT_MID, 0, 0);
+
+  boardList = lv_obj_create(t);
+  lv_obj_remove_style_all(boardList);
+  lv_obj_set_pos(boardList, 16, 70);
+  lv_obj_set_size(boardList, 448, 392);
+  lv_obj_set_flex_flow(boardList, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(boardList, 8, 0);
+  lv_obj_set_scroll_dir(boardList, LV_DIR_VER);
+  lv_obj_set_scrollbar_mode(boardList, LV_SCROLLBAR_MODE_OFF);
+
+  capTodo = makeCaption(boardList, "TO DO");
+  for (int i = 0; i < AICE_MAX_ITEMS; i++)
+    todoRow[i] = makeBoardRow(boardList, LIST_TODO, i);
+  capShop = makeCaption(boardList, "SHOPPING LIST");
+  for (int i = 0; i < AICE_MAX_ITEMS; i++)
+    shopRow[i] = makeBoardRow(boardList, LIST_SHOP, i);
+  capUp = makeCaption(boardList, "COMING UP");
+  for (int i = 0; i < AICE_MAX_UPCOMING; i++)
+    upRow[i] = makeBoardRow(boardList, LIST_UP, i);
+
+  boardNote = makeLabel(boardList, &font_text_18, COL_MUTED, "");
+  lv_obj_set_width(boardNote, 448);
+  lv_label_set_long_mode(boardNote, LV_LABEL_LONG_WRAP);
+}
+
+static void setShown(lv_obj_t *obj, bool shown)
+{
+  if (shown)
+    lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
+  else
+    lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+}
+
+// What aice home is, when it is not showing the board.
+static const char *aiceProblem(const NetStatus &st, char *buf, size_t len)
+{
+  switch (aice->state)
+  {
+  case AiceState::NotSet:
+    if (st.wifi == WifiState::Connected && st.ip[0])
+      snprintf(buf, len, "Not connected to aice home yet.\nSet its address and panel token at\nhttp://%s/", st.ip);
+    else
+      strlcpy(buf, "Not connected to aice home yet.", len);
+    return buf;
+  case AiceState::Loading:
+    return "Connecting to aice home...";
+  case AiceState::Error:
+    return "aice home is not answering.";
+  default:
+    return nullptr;
+  }
+}
+
+// Time left on a timer: "4:05", or "1:02:10" from an hour up.
+static void timerText(const AiceEntry &e, char *buf, size_t len)
+{
+  long left = e.secsLeft - (long)((millis() - aice->fetchedMs) / 1000);
+  if (left <= 0)
+    strlcpy(buf, "now", len);
+  else if (left < 3600)
+    snprintf(buf, len, "%ld:%02ld", left / 60, left % 60);
+  else
+    snprintf(buf, len, "%ld:%02ld:%02ld", left / 3600, (left / 60) % 60, left % 60);
+}
+
+static void renderBoard(const NetStatus &st)
+{
+  char buf[128];
+  const char *problem = aiceProblem(st, buf, sizeof(buf));
+  bool ok = !problem;
+  int chores = ok ? aice->choreCount : 0, shop = ok ? aice->shopCount : 0, up = ok ? aice->upCount : 0;
+  setShown(boardLights, ok);
+  setShown(capTodo, chores > 0);
+  setShown(capShop, shop > 0);
+  setShown(capUp, up > 0);
+  for (int i = 0; i < AICE_MAX_ITEMS; i++)
+  {
+    setShown(todoRow[i].card, i < chores);
+    if (i < chores)
+      lv_label_set_text(todoRow[i].text, aice->chores[i].text);
+    setShown(shopRow[i].card, i < shop);
+    if (i < shop)
+      lv_label_set_text(shopRow[i].text, aice->shopping[i].text);
+  }
+  for (int i = 0; i < AICE_MAX_UPCOMING; i++)
+  {
+    setShown(upRow[i].card, i < up);
+    if (i >= up)
+      continue;
+    const AiceEntry &e = aice->upcoming[i];
+    lv_label_set_text(upRow[i].text, e.name);
+    if (strcmp(e.kind, "timer") == 0)
+      timerText(e, buf, sizeof(buf));
+    else
+      strlcpy(buf, e.when, sizeof(buf));
+    lv_label_set_text(upRow[i].sub, buf);
+  }
+  bool empty = chores + shop + up == 0;
+  setShown(boardNote, empty);
+  if (empty)
+    lv_label_set_text(boardNote, problem ? problem : "Nothing on the board.\nSay \"Hey home\" to add a chore, something to buy, a timer or a reminder.");
+}
+
+// Running timers count down between board reads.
+static void tickTimers()
+{
+  if (aice->state != AiceState::Ok)
+    return;
+  char buf[16];
+  for (int i = 0; i < aice->upCount; i++)
+  {
+    if (strcmp(aice->upcoming[i].kind, "timer") != 0)
+      continue;
+    timerText(aice->upcoming[i], buf, sizeof(buf));
+    if (strcmp(lv_label_get_text(upRow[i].sub), buf) != 0)
+      lv_label_set_text(upRow[i].sub, buf);
+  }
+}
+
+static void musicPressed(lv_event_t *e)
+{
+  const char *action = (const char *)lv_event_get_user_data(e);
+  netAiceMusic(action);
+  if (strcmp(action, "play_pause") == 0)
+  {
+    aice->playing = !aice->playing;
+    lv_label_set_text(musicPlayIcon, aice->playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+  }
+}
+
+static lv_obj_t *makeRoundButton(lv_obj_t *parent, const char *symbol, lv_coord_t x, lv_coord_t size, const char *action)
+{
+  lv_obj_t *btn = makeButton(parent, "", size, size, nullptr);
+  lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
+  lv_obj_align(btn, LV_ALIGN_LEFT_MID, x, 0);
+  lv_obj_add_event_cb(btn, musicPressed, LV_EVENT_CLICKED, (void *)action);
+  lv_obj_t *icon = lv_obj_get_child(btn, 0);
+  lv_obj_set_style_text_font(icon, &lv_font_montserrat_32, 0);
+  lv_label_set_text(icon, symbol);
+  lv_obj_center(icon);
+  return icon;
+}
+
+static void buildMusic(lv_obj_t *t)
+{
+  lv_obj_t *title = makeLabel(t, &lv_font_montserrat_32, COL_TEXT, "Music");
+  lv_obj_set_pos(title, 22, 18);
+
+  musicCard = makeCard(t, 16, 80, 448, 180);
+  musicState = makeCaption(musicCard, "");
+  lv_obj_set_pos(musicState, 0, 0);
+  musicTitle = makeLabel(musicCard, &font_text_24, COL_TEXT, "");
+  lv_obj_set_pos(musicTitle, 0, 30);
+  lv_obj_set_size(musicTitle, 418, 2 * lv_font_get_line_height(&font_text_24));
+  lv_label_set_long_mode(musicTitle, LV_LABEL_LONG_DOT);
+  musicArtist = makeLabel(musicCard, &font_text_18, COL_MUTED, "");
+  lv_obj_set_pos(musicArtist, 0, 114);
+  oneLine(musicArtist, 418);
+
+  musicButtons = lv_obj_create(t);
+  lv_obj_remove_style_all(musicButtons);
+  lv_obj_set_pos(musicButtons, 16, 290);
+  lv_obj_set_size(musicButtons, 448, 132);
+  lv_obj_clear_flag(musicButtons, LV_OBJ_FLAG_SCROLLABLE);
+  makeRoundButton(musicButtons, LV_SYMBOL_PREV, 34, 96, "previous");
+  musicPlayIcon = makeRoundButton(musicButtons, LV_SYMBOL_PLAY, 160, 128, "play_pause");
+  lv_obj_set_style_bg_color(lv_obj_get_parent(musicPlayIcon), lv_color_hex(COL_ACCENT_DEEP), 0);
+  lv_obj_set_style_bg_opa(lv_obj_get_parent(musicPlayIcon), LV_OPA_COVER, 0);
+  makeRoundButton(musicButtons, LV_SYMBOL_NEXT, 318, 96, "next");
+
+  musicNote = makeLabel(t, &font_text_18, COL_MUTED, "");
+  lv_obj_set_pos(musicNote, 24, 92);
+  lv_obj_set_width(musicNote, 432);
+  lv_label_set_long_mode(musicNote, LV_LABEL_LONG_WRAP);
+}
+
+static void renderMusic(const NetStatus &st)
+{
+  char buf[128];
+  const char *problem = aiceProblem(st, buf, sizeof(buf));
+  if (!problem && !aice->hasMusic)
+    problem = "aice home has no music player switched on.";
+  setShown(musicCard, !problem);
+  setShown(musicButtons, !problem);
+  setShown(musicNote, problem != nullptr);
+  if (problem)
+  {
+    lv_label_set_text(musicNote, problem);
+    return;
+  }
+  bool song = aice->title[0];
+  lv_label_set_text(musicState, !song ? "NOTHING IS PLAYING" : aice->playing ? "PLAYING" : "PAUSED");
+  lv_label_set_text(musicTitle, song ? aice->title : "Start something on the home computer and it shows here.");
+  lv_obj_set_style_text_color(musicTitle, lv_color_hex(song ? COL_TEXT : COL_MUTED), 0);
+  lv_label_set_text(musicArtist, aice->artist);
+  lv_label_set_text(musicPlayIcon, aice->playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+}
+
+static uint32_t idHash(const char *s)
+{
+  uint32_t h = 2166136261u;
+  for (; *s; s++)
+    h = (h ^ (uint8_t)*s) * 16777619u;
+  return h;
+}
+
+// A banner when a timer, alarm, reminder or calendar notice comes due, and
+// when something new lands on the board. What was already there when the
+// panel started is not announced.
+static void checkAice(bool night)
+{
+  static uint32_t checked = UINT32_MAX;
+  if (aice->state != AiceState::Ok || aice->seq == checked)
+    return;
+  checked = aice->seq;
+
+  static long ringing[AICE_MAX_NOTES];
+  static int ringingCount = 0;
+  for (int i = aice->noteCount - 1; i >= 0; i--)
+  {
+    bool shown = false;
+    for (int k = 0; k < ringingCount; k++)
+      shown |= ringing[k] == aice->notes[i].id;
+    if (!shown)
+      notify(ICON_BELL, COL_WARN, aice->notes[i].text, night);
+  }
+  ringingCount = aice->noteCount;
+  for (int i = 0; i < ringingCount; i++)
+    ringing[i] = aice->notes[i].id;
+
+  static uint32_t known[2 * AICE_MAX_ITEMS];
+  static int knownCount = 0;
+  static bool seeded = false;
+  uint32_t now[2 * AICE_MAX_ITEMS];
+  int nowCount = 0;
+  char buf[96];
+  auto look = [&](const AiceItem &item, const char *what) {
+    uint32_t h = idHash(item.id);
+    now[nowCount++] = h;
+    bool had = false;
+    for (int k = 0; k < knownCount; k++)
+      had |= known[k] == h;
+    if (seeded && !had)
+    {
+      snprintf(buf, sizeof(buf), "%s: %s", what, item.text);
+      notify(ICON_BELL, COL_OK, buf, night);
+    }
+  };
+  for (int i = 0; i < aice->choreCount; i++)
+    look(aice->chores[i], "To do");
+  for (int i = 0; i < aice->shopCount; i++)
+    look(aice->shopping[i], "To buy");
+  memcpy(known, now, sizeof(uint32_t) * nowCount);
+  knownCount = nowCount;
+  seeded = true;
+}
+
+static void updateAice(const NetStatus &st, bool timeKnown, bool night)
+{
+  static bool hadIp = false;
+  bool hasIp = st.wifi == WifiState::Connected && st.ip[0];
+  uint32_t before = seenBoard;
+  netGetBoard(*aice);
+  if (aice->seq != before || hasIp != hadIp)
+  {
+    seenBoard = aice->seq;
+    hadIp = hasIp;
+    renderBoard(st);
+    renderMusic(st);
+  }
+  tickTimers();
+  if (timeKnown)
+    checkAice(night);
+}
+
 // ---- page dots ----
 
 static void pageChanged(lv_event_t *)
@@ -1716,6 +2076,8 @@ static void buildMain()
     lv_obj_clear_flag(page[i], LV_OBJ_FLAG_SCROLLABLE);
   }
   buildHome(page[PAGE_HOME]);
+  buildBoard(page[PAGE_BOARD]);
+  buildMusic(page[PAGE_MUSIC]);
 #if CALENDAR_ENABLED
   buildCalendar(page[PAGE_CALENDAR]);
 #endif
@@ -1983,6 +2345,22 @@ void uiShowPage(int page)
 
 void uiShowIdle() { lv_scr_load(scrIdle); }
 
+void uiPressBoard()
+{
+  if (aice->choreCount)
+  {
+    netAiceTicketDone(aice->chores[0].id);
+    lv_obj_add_flag(todoRow[0].card, LV_OBJ_FLAG_HIDDEN);
+  }
+}
+
+void uiPressMusic(const char *action)
+{
+  for (const char *known : {"play_pause", "next", "previous"})
+    if (strcmp(action, known) == 0)
+      netAiceMusic(known);
+}
+
 void uiShowSensor()
 {
   sensCount = bleGetSensors(sensInfo, BLE_MAX_SENSORS);
@@ -1997,6 +2375,7 @@ void uiBegin()
 {
   calEvents = (CalEvent *)ps_malloc(sizeof(CalEvent) * MAX_EVENTS);
   horoscopes = (Horoscope *)ps_malloc(sizeof(Horoscope) * ZODIAC_COUNT);
+  aice = (AiceBoard *)ps_calloc(1, sizeof(AiceBoard));
   buildBoot();
   buildMain();
   buildIdle();
@@ -2101,6 +2480,7 @@ void uiUpdate()
   }
 
   updateSensors();
+  updateAice(st, timeKnown, night);
   updateWifi(st);
   updateBoot(st, timeKnown);
   if (timeKnown)

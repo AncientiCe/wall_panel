@@ -8,3 +8,7 @@ void uiUpdate();
 void uiShowPage(int page);
 void uiShowIdle();
 void uiShowSensor(); // debug: open the first sensor's history
+// debug: press the first row's button on the Board page, or a Music button
+// (play_pause, next, previous), as a finger would.
+void uiPressBoard();
+void uiPressMusic(const char *action);

@@ -19,13 +19,16 @@
 #define CALENDAR_PERIOD_MS (10UL * 60 * 1000)
 #define CONNECT_TIMEOUT_MS 20000
 #define MAX_SCAN 20
+// The board is small and the connection is kept open, so reading it often is cheap.
+#define AICE_PERIOD_MS 3000
+#define AICE_RETRY_MS 15000
 
 enum class CmdType
 {
   Scan,
   Connect,
   Forget,
-  Scene,
+  AicePost, // a = path after /api/panel/, b = JSON body
   RefreshWeather,
   RefreshCalendar,
   RefreshHoroscopes,
@@ -57,6 +60,10 @@ static int eventCount = 0;
 static Horoscope *horoscopes; // ZODIAC_COUNT, in PSRAM
 static int horoscopeCount = 0;
 
+// The aice home board, in PSRAM (internal RAM is needed for TLS); guarded by eventsLock too.
+static AiceBoard *boardPtr;
+#define board (*boardPtr)
+
 static WebServer server(80);
 
 static Preferences prefs;
@@ -67,11 +74,15 @@ static void loadSettings()
 {
   Settings s = {};
   strlcpy(s.calendarUrl, prefs.getString("calUrl", "").c_str(), sizeof(s.calendarUrl));
-#ifdef SCENE_URL
-  strlcpy(s.sceneUrl, prefs.getString("sceneUrl", SCENE_URL).c_str(), sizeof(s.sceneUrl));
-#else
-  strlcpy(s.sceneUrl, prefs.getString("sceneUrl", "").c_str(), sizeof(s.sceneUrl));
+#ifndef AICE_URL
+#define AICE_URL ""
 #endif
+#ifndef AICE_TOKEN
+#define AICE_TOKEN ""
+#endif
+  // isKey first: getString logs an error for a key that was never saved.
+  strlcpy(s.aiceUrl, prefs.isKey("aiceUrl") ? prefs.getString("aiceUrl").c_str() : AICE_URL, sizeof(s.aiceUrl));
+  strlcpy(s.aiceToken, prefs.isKey("aiceToken") ? prefs.getString("aiceToken").c_str() : AICE_TOKEN, sizeof(s.aiceToken));
   s.zodiacMask = prefs.getUShort("zodiac", 0);
   s.nightAtSunset = prefs.getBool("nightSunset", true);
   s.nightStart = prefs.getInt("nightStart", 20 * 60 + 30);
@@ -274,30 +285,186 @@ static bool fetchWeather()
   return true;
 }
 
-static void postScene(const char *scene)
+// ---- aice home ----
+
+// One connection to aice home, kept open between reads. aice home has its own
+// certificate authority; like the calendar, the panel does not check it yet.
+static WiFiClientSecure aiceTls;
+static HTTPClient aiceHttp;
+static char aiceBase[96]; // the saved address with a .local name already looked up
+static bool aiceResolved = false;
+
+// Internal RAM holds one TLS connection at a time, so the open one to aice
+// home is closed before the calendar or the horoscopes are fetched.
+static void aiceClose()
+{
+  aiceHttp.end();
+  aiceTls.stop();
+}
+
+static void setAiceState(AiceState state)
+{
+  xSemaphoreTake(eventsLock, portMAX_DELAY);
+  board.state = state;
+  board.seq++;
+  xSemaphoreGive(eventsLock);
+}
+
+// "https://name.local:8791" becomes "https://192.168.x.y:8791": the ESP32's
+// own resolver does not look up .local names.
+static bool aiceResolve(const Settings &s)
+{
+  String url = s.aiceUrl;
+  while (url.endsWith("/"))
+    url.remove(url.length() - 1);
+  int hostStart = url.indexOf("://");
+  hostStart = hostStart < 0 ? 0 : hostStart + 3;
+  int hostEnd = url.indexOf(':', hostStart);
+  if (hostEnd < 0)
+    hostEnd = url.length();
+  String host = url.substring(hostStart, hostEnd);
+  if (host.endsWith(".local"))
+  {
+    IPAddress ip = MDNS.queryHost(host.substring(0, host.length() - 6), 2000);
+    if (ip == IPAddress(0, 0, 0, 0))
+    {
+      Serial.printf("aice: %s not found on the network\n", host.c_str());
+      return false;
+    }
+    url = url.substring(0, hostStart) + ip.toString() + url.substring(hostEnd);
+  }
+  strlcpy(aiceBase, url.c_str(), sizeof(aiceBase));
+  return true;
+}
+
+// Returns the HTTP status, or a negative HTTPClient error. `body` null = GET.
+static int aiceRequest(const Settings &s, const char *path, const char *body, String *answer)
+{
+  if (!aiceResolved)
+    aiceResolved = aiceResolve(s);
+  if (!aiceResolved)
+    return -1;
+  String url = String(aiceBase) + "/api/panel/" + path;
+  aiceTls.setInsecure();
+  aiceHttp.setReuse(true);
+  aiceHttp.setConnectTimeout(4000);
+  aiceHttp.setTimeout(5000);
+  if (!aiceHttp.begin(aiceTls, url))
+    return -1;
+  aiceHttp.addHeader("Authorization", String("Bearer ") + s.aiceToken);
+  int code;
+  if (body)
+  {
+    aiceHttp.addHeader("Content-Type", "application/json");
+    code = aiceHttp.POST(body);
+  }
+  else
+  {
+    code = aiceHttp.GET();
+  }
+  if (code > 0 && answer)
+    *answer = aiceHttp.getString();
+  else if (code > 0)
+    aiceHttp.getString(); // read it so the connection can be used again
+  aiceHttp.end();
+  if (code < 0)
+  {
+    // The address may have changed: look the name up again next time.
+    aiceTls.stop();
+    aiceResolved = false;
+  }
+  return code;
+}
+
+static bool fetchBoard()
 {
   Settings s;
   netGetSettings(s);
-  if (!s.sceneUrl[0])
+  if (!s.aiceUrl[0] || !s.aiceToken[0])
   {
-    Serial.printf("scene %s: no scene URL configured\n", scene);
-    return;
+    if (board.state != AiceState::NotSet)
+      setAiceState(AiceState::NotSet);
+    return false;
   }
-  if (WiFi.status() != WL_CONNECTED)
+  String body;
+  int code = aiceRequest(s, "board", nullptr, &body);
+  if (code != 200)
   {
-    Serial.printf("scene %s: wifi down\n", scene);
-    return;
+    if (board.state != AiceState::Error)
+      Serial.printf("aice: board http %d, heap free %u, largest block %u\n", code, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    setAiceState(AiceState::Error);
+    return false;
   }
-  HTTPClient http;
-  http.setTimeout(3000);
-  if (!http.begin(s.sceneUrl))
+  JsonDocument doc;
+  if (deserializeJson(doc, body))
+  {
+    Serial.println("aice: the board is not JSON");
+    setAiceState(AiceState::Error);
+    return false;
+  }
+  static AiceBoard *freshPtr = (AiceBoard *)ps_calloc(1, sizeof(AiceBoard));
+  AiceBoard &fresh = *freshPtr;
+  fresh = {};
+  fresh.state = AiceState::Ok;
+  auto items = [](JsonArray rows, AiceItem *out) {
+    int n = 0;
+    for (JsonObject row : rows)
+    {
+      if (n == AICE_MAX_ITEMS)
+        break;
+      strlcpy(out[n].id, row["id"] | "", sizeof(out[n].id));
+      strlcpy(out[n].text, row["text"] | "", sizeof(out[n].text));
+      n++;
+    }
+    return n;
+  };
+  fresh.choreCount = items(doc["chores"], fresh.chores);
+  fresh.shopCount = items(doc["shopping"], fresh.shopping);
+  int64_t nowMillis = doc["now_millis"] | (int64_t)0;
+  for (JsonObject row : doc["coming_up"].as<JsonArray>())
+  {
+    if (fresh.upCount == AICE_MAX_UPCOMING)
+      break;
+    AiceEntry &e = fresh.upcoming[fresh.upCount++];
+    e.id = row["id"] | 0L;
+    strlcpy(e.kind, row["kind"] | "", sizeof(e.kind));
+    strlcpy(e.name, row["name"] | "", sizeof(e.name));
+    strlcpy(e.when, row["when"] | "", sizeof(e.when));
+    e.secsLeft = (int32_t)(((row["at_millis"] | (int64_t)0) - nowMillis) / 1000);
+  }
+  for (JsonObject row : doc["notifications"].as<JsonArray>())
+  {
+    if (fresh.noteCount == AICE_MAX_NOTES)
+      break;
+    AiceNote &n = fresh.notes[fresh.noteCount++];
+    n.id = row["id"] | 0L;
+    strlcpy(n.kind, row["kind"] | "", sizeof(n.kind));
+    strlcpy(n.text, row["text"] | "", sizeof(n.text));
+  }
+  JsonObject music = doc["music"];
+  fresh.hasMusic = !music.isNull();
+  fresh.playing = music["playing"] | false;
+  strlcpy(fresh.title, music["title"] | "", sizeof(fresh.title));
+  strlcpy(fresh.artist, music["artist"] | "", sizeof(fresh.artist));
+  fresh.fetchedMs = millis();
+
+  xSemaphoreTake(eventsLock, portMAX_DELAY);
+  if (board.state != AiceState::Ok)
+    Serial.printf("aice: board ok, %d to do, %d to buy, %d coming up\n", fresh.choreCount, fresh.shopCount, fresh.upCount);
+  fresh.seq = board.seq + 1;
+  board = fresh;
+  xSemaphoreGive(eventsLock);
+  return true;
+}
+
+static void aicePost(const char *path, const char *body)
+{
+  Settings s;
+  netGetSettings(s);
+  if (!s.aiceUrl[0] || !s.aiceToken[0] || WiFi.status() != WL_CONNECTED)
     return;
-  http.addHeader("Content-Type", "application/json");
-  char body[96];
-  snprintf(body, sizeof(body), "{\"scene\":\"%s\"}", scene);
-  int code = http.POST(body);
-  http.end();
-  Serial.printf("scene %s: http %d\n", scene, code);
+  int code = aiceRequest(s, path, body[0] ? body : "{}", nullptr);
+  Serial.printf("aice: %s http %d\n", path, code);
 }
 
 // ---- calendar ----
@@ -359,6 +526,7 @@ static void fetchCalendar()
   }
   if (status.calendar != CalState::Ok)
     setCalState(CalState::Loading);
+  aiceClose();
 
   WiFiClientSecure tls;
   tls.setInsecure();
@@ -451,7 +619,8 @@ static void fetchHoroscopes()
 {
   Settings s;
   netGetSettings(s);
-  static Horoscope fresh[ZODIAC_COUNT];
+  static Horoscope *fresh = (Horoscope *)ps_malloc(sizeof(Horoscope) * ZODIAC_COUNT);
+  aiceClose();
   int n = 0;
   for (int i = 0; i < ZODIAC_COUNT; i++)
   {
@@ -543,6 +712,11 @@ static void handleRoot()
   if (status.calendar == CalState::Error && calError[0])
     calInfo += String(": <b>") + htmlEscape(calError) + "</b>";
 
+  const char *aiceState[] = {"not set", "connecting", "connected", "not answering, or the token is wrong"};
+  String aiceInfo = aiceState[(int)board.state];
+  if (s.aiceUrl[0] && !s.aiceToken[0])
+    aiceInfo = "the panel token is missing";
+
   // The calendar URL contains a token, so the page never shows it back.
   String page = String(
       "<!doctype html><html><head><meta name=viewport content='width=device-width'>"
@@ -555,9 +729,12 @@ static void handleRoot()
       "<small>Calendar: ") + calInfo + ". Paste the Apps Script web app URL including ?token=...</small>"
       "<label><input type=checkbox name=calClear> Remove calendar URL</label>"
       "<label>Horoscope signs</label>" + zodiacBoxes(s.zodiacMask) +
-      "<label>Scene URL (aice)</label>"
-      "<input type=url name=scene value=\"" + htmlEscape(s.sceneUrl) + "\">"
-      "<small>Scene buttons POST {\"scene\":\"Away\"} here. Blank disables.</small>"
+      "<label>aice home address</label>"
+      "<input type=url name=aice placeholder='https://192.168.1.10:8791' value=\"" + htmlEscape(s.aiceUrl) + "\">"
+      "<small>aice home: " + aiceInfo + ". Blank switches the Board and Music pages off.</small>"
+      "<label>aice home panel token</label>"
+      "<input type=text name=aiceToken autocomplete=off placeholder='leave blank to keep the current one'>"
+      "<small>The contents of panel.token beside aice home's property file. Never shown back.</small>"
       "<label>Night mode starts</label>"
       "<label style='font-weight:normal'><input type=radio name=nightMode value=sunset" +
       (s.nightAtSunset ? " checked" : "") + "> At sunset or the time below, whichever is earlier</label>"
@@ -584,9 +761,15 @@ static void handleSave()
     prefs.putString("calUrl", "");
   else if (!cal.isEmpty())
     prefs.putString("calUrl", cal);
-  String scene = server.arg("scene");
-  scene.trim();
-  prefs.putString("sceneUrl", scene);
+  String aice = server.arg("aice");
+  aice.trim();
+  prefs.putString("aiceUrl", aice);
+  String aiceToken = server.arg("aiceToken");
+  aiceToken.trim();
+  if (aice.isEmpty())
+    prefs.remove("aiceToken");
+  else if (!aiceToken.isEmpty())
+    prefs.putString("aiceToken", aiceToken);
   uint16_t zodiac = 0;
   for (int i = 0; i < server.args(); i++)
     if (server.argName(i) == "z")
@@ -599,6 +782,7 @@ static void handleSave()
   loadSettings();
   netSetNightBrightness(server.arg("nightBright").toInt());
 
+  aiceResolved = false; // the address may be new
   Cmd cmd = {CmdType::RefreshCalendar};
   xQueueSend(cmdQueue, &cmd, 0);
   if (zodiacChanged)
@@ -713,6 +897,8 @@ static void netTask(void *)
   uint32_t lastWeather = 0;
   bool haveWeather = false;
   uint32_t lastCalendar = 0;
+  uint32_t lastBoard = 0;
+  bool haveBoard = false;
   int horoscopeDay = -1; // local day of year last fetched
   bool serverStarted = false;
   bool otaStarted = false;
@@ -744,8 +930,9 @@ static void netTask(void *)
         WiFi.disconnect();
         setWifi(WifiState::NoCreds, "");
         break;
-      case CmdType::Scene:
-        postScene(cmd.a);
+      case CmdType::AicePost:
+        aicePost(cmd.a, cmd.b);
+        lastBoard = 0; // show the result at once
         break;
       case CmdType::RefreshWeather:
         lastWeather = 0;
@@ -845,6 +1032,12 @@ static void netTask(void *)
       lastWeather = millis();
     }
 
+    if (lastBoard == 0 || millis() - lastBoard > (haveBoard ? AICE_PERIOD_MS : AICE_RETRY_MS))
+    {
+      haveBoard = fetchBoard();
+      lastBoard = millis();
+    }
+
     if (CALENDAR_ENABLED && (lastCalendar == 0 || millis() - lastCalendar > CALENDAR_PERIOD_MS))
     {
       fetchCalendar();
@@ -883,8 +1076,10 @@ void netBegin()
   events = (CalEvent *)ps_malloc(sizeof(CalEvent) * MAX_EVENTS);
   freshEvents = (CalEvent *)ps_malloc(sizeof(CalEvent) * MAX_EVENTS);
   horoscopes = (Horoscope *)ps_malloc(sizeof(Horoscope) * ZODIAC_COUNT);
+  boardPtr = (AiceBoard *)ps_calloc(1, sizeof(AiceBoard));
   status.wifi = WifiState::Connecting;
   status.calendar = CALENDAR_ENABLED && settings.calendarUrl[0] ? CalState::Loading : CalState::NotSet;
+  board.state = settings.aiceUrl[0] && settings.aiceToken[0] ? AiceState::Loading : AiceState::NotSet;
   cmdQueue = xQueueCreate(6, sizeof(Cmd));
   xTaskCreatePinnedToCore(netTask, "net", 12288, nullptr, 1, nullptr, 0);
 }
@@ -922,7 +1117,36 @@ int netGetScan(ScanEntry *out, int max)
 void netRequestScan() { send(CmdType::Scan); }
 void netConnect(const char *ssid, const char *pass) { send(CmdType::Connect, ssid, pass); }
 void netForget() { send(CmdType::Forget); }
-void netSendScene(const char *scene) { send(CmdType::Scene, scene); }
+
+void netGetBoard(AiceBoard &out)
+{
+  xSemaphoreTake(eventsLock, portMAX_DELAY);
+  out = board;
+  xSemaphoreGive(eventsLock);
+}
+
+void netAiceTicketDone(const char *id)
+{
+  char path[65];
+  snprintf(path, sizeof(path), "tickets/%s/done", id);
+  send(CmdType::AicePost, path);
+}
+
+void netAiceCancel(long id)
+{
+  char path[65];
+  snprintf(path, sizeof(path), "schedule/%ld/cancel", id);
+  send(CmdType::AicePost, path);
+}
+
+void netAiceMusic(const char *action)
+{
+  char path[65];
+  snprintf(path, sizeof(path), "music/%s", action);
+  send(CmdType::AicePost, path);
+}
+
+void netAiceLights(bool on) { send(CmdType::AicePost, "lights", on ? "{\"state\":\"on\"}" : "{\"state\":\"off\"}"); }
 void netRefreshWeather() { send(CmdType::RefreshWeather); }
 
 int netGetHoroscopes(Horoscope *out, int max)

@@ -44,13 +44,15 @@ The display pins and the ST7701 init sequence (`st7701_type9_init_operations`) c
 - **Automatic location and time zone** from the public IP (ip-api.com), so nothing has to be typed in.
 - **Home:** large clock, current weather, and the next 5 calendar events of the week. Bin collections get a bin icon.
 - **Calendar:** Day, Week and Month views (weeks start on Monday) with an event count on each day; tap a day to see its events. Google Calendar is read through a small Apps Script in your own account (see below).
+- **Board** (with [aice home](#aice-home)): the family's to-do list and shopping list, each with a tick button, and what is coming up (timers count down; the cross cancels a timer, alarm, reminder or calendar entry). Two buttons switch the lights on and off.
+- **Music** (with aice home): what the home computer is playing, with previous, play/pause and next.
 - **Weather** from Open-Meteo (no API key): current conditions, humidity, wind, sunrise and sunset, every 2 hours for 12 hours, 5 days, refreshed every 5 minutes. A rain-in-X-minutes warning uses the 15-minute forecast. Tap the temperature to refresh.
 - **Horoscope:** today's reading for one or more signs, chosen on the settings page.
 - **Analog clock** with the date and current weather.
 - **Idle logo screen:** after 90 seconds without a touch during the day, the panel fades to the logo (with a small time and weather line). Only a tap or a notification wakes it.
-- **Notifications:** a banner for an event starting within 10 minutes, rain within 30 minutes, and bins the evening before (from 18:00) and the morning of (from 07:00).
+- **Notifications:** a banner for an event starting within 10 minutes, rain within 30 minutes, and bins the evening before (from 18:00) and the morning of (from 07:00). With aice home also when a timer, alarm, reminder or calendar notice comes due, and when a new chore or shopping item is added.
 - **Night mode:** from sunset or 20:30, whichever is earlier, until 06:30 (configurable). The screen stays off; a tap wakes it dimmed for 30 seconds and that tap is not passed on to the UI. Notifications don't switch the screen on at night.
-- **Settings web page** at `http://<panel-ip>/` (the address is shown on the Wi-Fi screen): calendar feed URL, horoscope signs, scene URL, and night mode times.
+- **Settings web page** at `http://<panel-ip>/` (the address is shown on the Wi-Fi screen): calendar feed URL, horoscope signs, the aice home address and panel token, and night mode times.
 - **Accented text:** the UI fonts include Latin-1 and Latin Extended-A (German, Romanian and most European languages).
 
 ## Build and flash
@@ -73,7 +75,7 @@ On first boot, the panel opens the Wi-Fi screen. After it connects, it finds its
 
 ### Optional: compile-time settings
 
-[include/secrets.h.example](include/secrets.h.example) lists optional settings: fallback Wi-Fi used only when nothing is saved on the device, and a default scene URL. Copy it to `include/secrets.h`, which is gitignored. Normally you don't need it.
+[include/secrets.h.example](include/secrets.h.example) lists optional settings: fallback Wi-Fi used only when nothing is saved on the device, a default aice home address and panel token, and the password for wireless updates. Copy it to `include/secrets.h`, which is gitignored. Normally you don't need it.
 
 ## Google Calendar
 
@@ -93,10 +95,19 @@ If something is wrong, the settings page says what: an HTML page instead of even
 
 **Privacy:** anyone with the URL and token can read your event titles and times for that 10-week window (read-only). To revoke it, change `TOKEN` and redeploy, or remove the script's access at [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
 
+## aice home
+
+The Board and Music pages, the light buttons and the extra notifications come from an [aice](https://github.com/AncientiCe/aice) home pack (`aice-home`) on the same network. Nothing leaves the home network.
+
+1. In aice home's `property.json`, add `"panel_token_file": "panel.token"` and, for the Music page on a Windows computer, `"music": "system"`. Restart aice home; it creates `panel.token` beside the file.
+2. On the panel's settings page, enter the aice home address (for example `https://192.168.1.10:8791`; a `.local` name works too) and paste the contents of `panel.token`.
+
+The panel reads the board every 3 seconds over one open connection. The token only opens aice home's panel API: the board, tick off, cancel, lights and the music buttons. The music player is whatever the computer running aice home is playing (a music app or a browser tab).
+
 ## Security notes
 
-- Calendar and horoscope requests use HTTPS, but the panel does not check server certificates yet (`WiFiClientSecure::setInsecure()`). Someone in control of your network could read the calendar token.
-- The settings page has no password. Anyone on your Wi-Fi can change the settings, but the page never shows the saved calendar URL.
+- Calendar, horoscope and aice home requests use HTTPS, but the panel does not check server certificates yet (`WiFiClientSecure::setInsecure()`). Someone in control of your network could read the calendar token or the aice home panel token.
+- The settings page has no password. Anyone on your Wi-Fi can change the settings, but the page never shows the saved calendar URL or the aice home panel token.
 - Wi-Fi credentials and settings are stored unencrypted in the ESP32's NVS flash, so anyone with physical access can read them.
 
 ## Serial debug commands
@@ -106,8 +117,10 @@ Over the USB serial port at 115200 baud:
 | Command | What it does |
 |---|---|
 | `shot` | Dumps the framebuffer (480x480 RGB565) |
-| `page N` | Switches to page N (0 Home, 1 Calendar, 2 Weather, 3 Horoscope, 4 Clock) |
+| `page N` | Switches to page N (0 Home, 1 Board, 2 Music, 3 Weather, 4 Sensors, 5 Horoscope, 6 Clock) |
 | `idle` | Shows the idle logo screen |
+| `tick` | Ticks off the first to-do on the Board page |
+| `music play_pause`, `music next`, `music previous` | Presses a button on the Music page |
 
 [tools/screenshot.py](tools/screenshot.py) wraps this and saves a PNG without resetting the board (it opens the port with DTR/RTS held low):
 
@@ -122,7 +135,7 @@ It needs `pyserial` and `pillow`, and takes about 40 seconds per screenshot at 1
 | Path | Contents |
 |---|---|
 | [src/main.cpp](src/main.cpp) | Display and touch setup, LVGL loop, serial commands |
-| [src/net.cpp](src/net.cpp) | Background network task on core 0: Wi-Fi, geolocation, weather, calendar, horoscopes, settings web page |
+| [src/net.cpp](src/net.cpp) | Background network task on core 0: Wi-Fi, geolocation, weather, calendar, horoscopes, the aice home board, settings web page |
 | [src/ui.cpp](src/ui.cpp) | All screens, notifications and the night/idle logic |
 | [src/power.cpp](src/power.cpp) | Backlight PWM and night-mode wake handling |
 | [include/lv_conf.h](include/lv_conf.h) | LVGL configuration (widget memory in PSRAM) |

@@ -136,7 +136,9 @@ void setup()
 }
 
 // Serial debug commands: "shot" dumps the framebuffer (read it with
-// tools/screenshot.py), "page N" switches page, "idle" shows the logo.
+// tools/screenshot.py), "page N" switches page, "idle" shows the logo,
+// "tick" ticks off the first to-do on the Board, "music next" presses a
+// Music button.
 static void serialCommands()
 {
   if (!Serial.available())
@@ -166,6 +168,14 @@ static void serialCommands()
   else if (cmd == "idle")
   {
     uiShowIdle();
+  }
+  else if (cmd == "tick")
+  {
+    uiPressBoard();
+  }
+  else if (cmd.startsWith("music "))
+  {
+    uiPressMusic(cmd.substring(6).c_str());
   }
 }
 
